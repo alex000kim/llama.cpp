@@ -3745,17 +3745,15 @@ static void ggml_compute_forward_rms_norm_f32(
 
                 float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
 
-                memcpy(y, x, ne00 * sizeof(float));
-                // for (int i00 = 0; i00 < ne00; i00++) {
-                //     y[i00] = x[i00];
-                // }
-
                 const float scale = 1.0f/sqrtf(mean + eps);
 
                 // if you hit this, likely you got an inf somewhere earlier
                 assert(scale > 0.0f);
 
-                ggml_vec_scale_f32(ne00, y, scale);
+                // fused copy + scale
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    y[i00] = x[i00] * scale;
+                }
             }
         }
     }
@@ -3776,6 +3774,61 @@ void ggml_compute_forward_rms_norm(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// fused rms_norm + mul: y = rms_norm(x) * w
+void ggml_compute_forward_rms_norm_mul_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * rms_node,
+        ggml_tensor * mul_node) {
+
+    const ggml_tensor * src0    = rms_node->src[0];
+    const ggml_tensor * weights = (mul_node->src[0] == rms_node) ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(src0->nb[0] == sizeof(float));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne03 = src0->ne[3];
+
+    const size_t nb01 = src0->nb[1];
+    const size_t nb02 = src0->nb[2];
+    const size_t nb03 = src0->nb[3];
+
+    const size_t nb1 = mul_node->nb[1];
+    const size_t nb2 = mul_node->nb[2];
+    const size_t nb3 = mul_node->nb[3];
+
+    float eps;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+
+    GGML_ASSERT(eps >= 0.0f);
+
+    for (int64_t i03 = 0; i03 < ne03; i03++) {
+        for (int64_t i02 = 0; i02 < ne02; i02++) {
+            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+                const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+                const float * w = (float *) ((char *) weights->data + (i01 % weights->ne[1])*weights->nb[1] + (i02 % weights->ne[2])*weights->nb[2] + (i03 % weights->ne[3])*weights->nb[3]);
+                float       * y = (float *) ((char *) mul_node->data + i01*nb1 + i02*nb2 + i03*nb3);
+
+                ggml_float sum = 0.0;
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    sum += (ggml_float)(x[i00] * x[i00]);
+                }
+
+                const float mean = sum/ne00;
+                const float scale = 1.0f/sqrtf(mean + eps);
+
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    y[i00] = x[i00] * scale * w[i00];
+                }
+            }
+        }
     }
 }
 
@@ -5290,17 +5343,20 @@ static void ggml_compute_forward_soft_max_f32(
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
-                ggml_vec_cpy_f32  (ne00, wp, sp);
-                ggml_vec_scale_f32(ne00, wp, scale);
+                // fused copy + scale + mask
                 if (mp_f32) {
                     if (use_f16) {
                         for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
+                            wp[i] = sp[i] * scale + slope * GGML_CPU_FP16_TO_FP32(mp_f16[i]);
                         }
                     } else {
                         for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*mp_f32[i];
+                            wp[i] = sp[i] * scale + slope * mp_f32[i];
                         }
+                    }
+                } else {
+                    for (int i = 0; i < ne00; ++i) {
+                        wp[i] = sp[i] * scale;
                     }
                 }
 
@@ -8551,24 +8607,24 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
             simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
-            ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
-
-            // Set padded KQ entries to -inf so softmax gives them zero weight
-            if (kv_tile < KV_TILE_SZ) {
-                for (int tq = 0; tq < Q_TILE_SZ; tq++) {
-                    for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
-                        KQ[tq * KV_TILE_SZ + tk] = -INFINITY;
-                    }
-                }
-            }
 
             if (logit_softcap != 0.0f) {
+                ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
+
+                if (kv_tile < KV_TILE_SZ) {
+                    for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+                        for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                            KQ[tq * KV_TILE_SZ + tk] = -INFINITY;
+                        }
+                    }
+                }
+
                 ggml_vec_tanh_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, KQ);
                 ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, logit_softcap);
-            }
 
-            if (mask) {
-                ggml_vec_add_f32(tile_rows * KV_TILE_SZ, KQ, KQ, mask32);
+                if (mask) {
+                    ggml_vec_add_f32(tile_rows * KV_TILE_SZ, KQ, KQ, mask32);
+                }
             }
 
             bool skip[Q_TILE_SZ] = {};
@@ -8577,7 +8633,61 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 float * kq_row = KQ + tq * KV_TILE_SZ;
 
                 float tile_max;
-                ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+
+                if (logit_softcap == 0.0f) {
+                    // fused scale + mask + max
+                    const float * mask_row = mask32 + tq * KV_TILE_SZ;
+                    tile_max = -INFINITY;
+                    int tk = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                    {
+                        const __m256 vscale = _mm256_set1_ps(scale);
+                        __m256 vmax = _mm256_set1_ps(-INFINITY);
+                        for (; tk + 7 < kv_tile; tk += 8) {
+                            __m256 vkq = _mm256_loadu_ps(kq_row + tk);
+                            __m256 vmask = _mm256_loadu_ps(mask_row + tk);
+                            // kq*scale + mask
+                            vkq = _mm256_fmadd_ps(vkq, vscale, vmask);
+                            _mm256_storeu_ps(kq_row + tk, vkq);
+                            vmax = _mm256_max_ps(vmax, vkq);
+                        }
+                        // horizontal max
+                        __m128 hi = _mm256_extractf128_ps(vmax, 1);
+                        __m128 lo = _mm256_castps256_ps128(vmax);
+                        __m128 m128 = _mm_max_ps(hi, lo);
+                        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+                        m128 = _mm_max_ss(m128, _mm_movehdup_ps(m128));
+                        tile_max = _mm_cvtss_f32(m128);
+                    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+                    {
+                        const float32x4_t vscale = vdupq_n_f32(scale);
+                        float32x4_t vmax = vdupq_n_f32(-INFINITY);
+                        for (; tk + 3 < kv_tile; tk += 4) {
+                            float32x4_t vkq = vld1q_f32(kq_row + tk);
+                            float32x4_t vmask = vld1q_f32(mask_row + tk);
+                            // kq*scale + mask
+                            vkq = vmlaq_f32(vmask, vkq, vscale);
+                            vst1q_f32(kq_row + tk, vkq);
+                            vmax = vmaxq_f32(vmax, vkq);
+                        }
+                        // horizontal max
+                        tile_max = vmaxvq_f32(vmax);
+                    }
+#endif
+                    // scalar tail
+                    for (; tk < kv_tile; tk++) {
+                        float val = kq_row[tk] * scale + mask_row[tk];
+                        kq_row[tk] = val;
+                        if (val > tile_max) tile_max = val;
+                    }
+                    // pad with -inf
+                    for (int tp = kv_tile; tp < KV_TILE_SZ; tp++) {
+                        kq_row[tp] = -INFINITY;
+                    }
+                } else {
+                    ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+                }
 
                 if (tile_max == -INFINITY) {
                     skip[tq] = true;
@@ -8593,7 +8703,6 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     S[tq] *= ms;
                 }
                 M[tq] = Mnew;
-
 
                 S[tq] += ggml_vec_soft_max_f32(KV_TILE_SZ, kq_row, kq_row, Mnew);
             }

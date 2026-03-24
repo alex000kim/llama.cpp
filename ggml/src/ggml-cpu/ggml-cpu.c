@@ -1305,30 +1305,32 @@ UseGgmlGemm1:;
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-    #if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                                ne10);
+        // partition by row when many rows, by element otherwise
+        const int64_t total_rows = ne13 * ne12 * ne11;
+        if (total_rows >= nth) {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+                        from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
+                                   (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
+                                    ne10);
+                    }
+                }
+            }
+        } else {
+            const size_t bs = ggml_blck_size(vec_dot_type);
+            const int64_t ne10_block_start = (ith * ne10/bs) / nth;
+            const int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10),
+                                   (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
+                                   (ne10_block_end - ne10_block_start) * bs);
+                    }
                 }
             }
         }
-    #else
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
-                               (ne10_block_end - ne10_block_start) * bs);
-                }
-            }
-        }
-    #endif
     }
 
     if (ith == 0) {
@@ -2979,6 +2981,21 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        // fuse RMS_NORM + MUL when the intermediate result has no other consumers
+        {
+            const enum ggml_op fuse_ops[2] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+            if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+                struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+                ggml_compute_forward_rms_norm_mul_f32(&params, node, next);
+                // +2 because we processed two nodes (rms_norm + mul)
+                if (node_n + 2 < cgraph->n_nodes) {
+                    ggml_barrier(state->threadpool);
+                }
+                node_n++;
+                continue;
+            }
         }
 
         ggml_compute_forward(&params, node);
